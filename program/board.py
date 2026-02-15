@@ -38,13 +38,13 @@ class Board:
     
     def setup_initial_position(self):
         """设置初始棋子布局"""
-        from pieces.king import King
-        from pieces.advisor import Advisor
-        from pieces.elephant import Elephant
-        from pieces.horse import Horse
-        from pieces.rook import Rook
-        from pieces.cannon import Cannon
-        from pieces.pawn import Pawn
+        from program.pieces.king import King
+        from program.pieces.advisor import Advisor
+        from program.pieces.elephant import Elephant
+        from program.pieces.horse import Horse
+        from program.pieces.rook import Rook
+        from program.pieces.cannon import Cannon
+        from program.pieces.pawn import Pawn
         
         # 清空棋盘
         self.grid = [[None for _ in range(BOARD_COLS)] for _ in range(BOARD_ROWS)]
