@@ -12,6 +12,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import *
 from program.board import Board
 from program.ai import get_best_move
+from program.endgame import get_all_puzzles, get_next_puzzle
 
 
 class ChessGame:
@@ -46,6 +47,12 @@ class ChessGame:
         # 人机模式：红方走完后需要触发 AI 走棋
         self.pending_ai_move = False
         
+        # 残局模式相关
+        self.endgame_puzzles = get_all_puzzles()
+        self.current_puzzle = None
+        self.endgame_win = False       # 本局结果：True=通关，False=失败
+        self.endgame_buttons = []      # 选题界面卡片按钮列表
+        
         # 主菜单按钮
         self.menu_buttons = self._create_menu_buttons()
         
@@ -56,13 +63,18 @@ class ChessGame:
         self.show_fps = SHOW_FPS
     
     def _create_menu_buttons(self):
-        """创建主菜单按钮（对战模式、人机模式）"""
+        """创建主菜单按钮（对战模式、人机模式、残局练习）"""
         center_x = WINDOW_WIDTH // 2
-        start_y = 320
+        start_y = 300
         btn_w, btn_h = 320, 56
         spacing = 80
         buttons = []
-        for i, (label, mode) in enumerate([('对战模式', 'vs_human'), ('人机模式 (你红 / AI黑)', 'vs_ai')]):
+        items = [
+            ('对战模式', 'vs_human'),
+            ('人机模式 (你红 / AI黑)', 'vs_ai'),
+            ('残局练习', 'endgame'),
+        ]
+        for i, (label, mode) in enumerate(items):
             rect = pygame.Rect(0, 0, btn_w, btn_h)
             rect.center = (center_x, start_y + i * spacing)
             buttons.append({'label': label, 'rect': rect, 'mode': mode})
@@ -98,28 +110,83 @@ class ChessGame:
         self.valid_moves = []
         self.last_move = []
         self.pending_ai_move = False
+        self.current_puzzle = None
+        self.endgame_win = False
         self.game_state = GAME_STATES['PLAYING']
-    
+
+    def start_endgame_puzzle(self, puzzle):
+        """加载残局题目并开始对局"""
+        from program.pieces.king import King
+        from program.pieces.advisor import Advisor
+        from program.pieces.elephant import Elephant
+        from program.pieces.horse import Horse
+        from program.pieces.rook import Rook
+        from program.pieces.cannon import Cannon
+        from program.pieces.pawn import Pawn
+
+        _piece_cls = {
+            'KING': King, 'ADVISOR': Advisor, 'ELEPHANT': Elephant,
+            'HORSE': Horse, 'ROOK': Rook, 'CANNON': Cannon, 'PAWN': Pawn,
+        }
+
+        self.board = Board()
+        # 不调用 setup_initial_position，手动摆子
+        for (color, piece_type, row, col) in puzzle['pieces']:
+            cls = _piece_cls.get(piece_type)
+            if cls:
+                piece = cls(color)
+                self.board.place_piece(piece, row, col)
+                if piece_type == 'KING':
+                    self.board.king_positions[color] = (row, col)
+
+        # 设置先手方
+        first = puzzle.get('first_player', 'RED')
+        self.board.current_player = RED_PLAYER if first == 'RED' else BLACK_PLAYER
+
+        self.game_mode = 'vs_ai'
+        self.selected_piece_pos = None
+        self.valid_moves = []
+        self.last_move = []
+        self.pending_ai_move = False
+        self.current_puzzle = puzzle
+        self.endgame_win = False
+        self.game_state = GAME_STATES['PLAYING']
+
     def handle_events(self):
         """处理事件"""
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 self.running = False
-            
+
             elif event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_ESCAPE:
                     self.running = False
+                elif event.key == pygame.K_b:
+                    # B键：残局模式下返回选题界面
+                    if self.current_puzzle is not None:
+                        self._enter_endgame_select()
                 elif self.game_state == GAME_STATES['PLAYING'] and self.board:
-                    if event.key == pygame.K_u:  # U键悔棋
+                    if event.key == pygame.K_u:
                         self.undo_move()
-                    elif event.key == pygame.K_r:  # R键重新开始
+                    elif event.key == pygame.K_r:
                         self.restart_game()
-            
+                elif self.game_state == GAME_STATES['GAME_OVER']:
+                    if event.key == pygame.K_r:
+                        self.restart_game()
+                    elif event.key == pygame.K_n and self.current_puzzle and self.endgame_win:
+                        next_p = get_next_puzzle(self.current_puzzle['id'])
+                        if next_p:
+                            self.start_endgame_puzzle(next_p)
+                        else:
+                            self._enter_endgame_select()
+
             elif event.type == pygame.MOUSEBUTTONDOWN:
                 if event.button != 1:
                     continue
                 if self.game_state == GAME_STATES['MENU']:
                     self._handle_menu_click(event.pos)
+                elif self.game_state == GAME_STATES['ENDGAME_SELECT']:
+                    self._handle_endgame_select_click(event.pos)
                 else:
                     self.handle_click(event.pos)
     
@@ -127,7 +194,45 @@ class ChessGame:
         """主菜单按钮点击"""
         for btn in self.menu_buttons:
             if btn['rect'].collidepoint(pos):
-                self.start_game(btn['mode'])
+                if btn['mode'] == 'endgame':
+                    self._enter_endgame_select()
+                else:
+                    self.start_game(btn['mode'])
+                return
+
+    def _enter_endgame_select(self):
+        """进入残局选题界面，构建题目卡片按钮"""
+        self.game_state = GAME_STATES['ENDGAME_SELECT']
+        self._build_endgame_buttons()
+
+    def _build_endgame_buttons(self):
+        """根据题库列表构建选题卡片按钮"""
+        self.endgame_buttons = []
+        per_row = ENDGAME_PUZZLES_PER_ROW
+        card_w = 340
+        card_h = 120
+        gap_x = 40
+        gap_y = 20
+        total_w = per_row * card_w + (per_row - 1) * gap_x
+        start_x = (WINDOW_WIDTH - total_w) // 2
+        start_y = 160
+        for idx, puzzle in enumerate(self.endgame_puzzles):
+            row_idx = idx // per_row
+            col_idx = idx % per_row
+            x = start_x + col_idx * (card_w + gap_x)
+            y = start_y + row_idx * (card_h + gap_y)
+            rect = pygame.Rect(x, y, card_w, card_h)
+            self.endgame_buttons.append({'rect': rect, 'puzzle': puzzle})
+
+    def _handle_endgame_select_click(self, pos):
+        """残局选题界面点击处理"""
+        # 返回主菜单按钮
+        if hasattr(self, '_endgame_back_btn') and self._endgame_back_btn.collidepoint(pos):
+            self.game_state = GAME_STATES['MENU']
+            return
+        for btn in self.endgame_buttons:
+            if btn['rect'].collidepoint(pos):
+                self.start_endgame_puzzle(btn['puzzle'])
                 return
     
     def handle_click(self, pos):
@@ -213,11 +318,14 @@ class ChessGame:
         self.start_game(self.game_mode if self.game_mode else 'vs_human')
     
     def check_game_over(self):
-        """检查游戏是否结束"""
-        # 检查是否有一方被将死
+        """检查游戏是否结束：普通模式 + 残局模式"""
         player_color = self.board.get_player_color()
         if self.board.is_checkmate(player_color):
             self.game_state = GAME_STATES['GAME_OVER']
+            if self.current_puzzle is not None:
+                # 残局：当前轮到谁走棋谁被将死
+                # player_color 是被将死的一方
+                self.endgame_win = (player_color == 'BLACK')
     
     def draw(self):
         """绘制游戏画面"""
@@ -225,6 +333,11 @@ class ChessGame:
         
         if self.game_state == GAME_STATES['MENU']:
             self.draw_menu()
+            pygame.display.flip()
+            return
+
+        if self.game_state == GAME_STATES['ENDGAME_SELECT']:
+            self.draw_endgame_select()
             pygame.display.flip()
             return
         
@@ -527,10 +640,84 @@ class ChessGame:
         self.screen.blit(winner_text, winner_rect)
         
         # 提示
-        hint = self.normal_font.render('按 R 键重新开始', True, TEXT_COLOR)
-        hint_rect = hint.get_rect(center=(WINDOW_WIDTH // 2, box_y + 200))
-        self.screen.blit(hint, hint_rect)
+        if self.current_puzzle is not None:
+            if self.endgame_win:
+                line1 = '恭喜！残局破解成功！'
+                line2 = 'N键: 下一题    B键: 返回选题'
+            else:
+                line1 = '很遗憾，再接再厉！'
+                line2 = 'R键: 重试    B键: 返回选题'
+            t1 = self.normal_font.render(line1, True, TEXT_COLOR)
+            t1_rect = t1.get_rect(center=(WINDOW_WIDTH // 2, box_y + 195))
+            self.screen.blit(t1, t1_rect)
+            t2 = self.small_font.render(line2, True, TEXT_COLOR)
+            t2_rect = t2.get_rect(center=(WINDOW_WIDTH // 2, box_y + 235))
+            self.screen.blit(t2, t2_rect)
+        else:
+            hint = self.normal_font.render('按 R 键重新开始', True, TEXT_COLOR)
+            hint_rect = hint.get_rect(center=(WINDOW_WIDTH // 2, box_y + 200))
+            self.screen.blit(hint, hint_rect)
     
+
+    def draw_endgame_select(self):
+        """绘制残局选题界面"""
+        self.screen.fill(BACKGROUND_COLOR)
+
+        # 标题
+        title = self.title_font.render('残局练习', True, TITLE_COLOR)
+        title_rect = title.get_rect(center=(WINDOW_WIDTH // 2, 60))
+        self.screen.blit(title, title_rect)
+
+        sub = self.small_font.render('选择一道残局题目开始练习  |  B键返回主菜单', True, TEXT_COLOR)
+        sub_rect = sub.get_rect(center=(WINDOW_WIDTH // 2, 105))
+        self.screen.blit(sub, sub_rect)
+
+        pygame.draw.line(self.screen, LINE_COLOR,
+                         (80, 125), (WINDOW_WIDTH - 80, 125), 2)
+
+        mouse_pos = pygame.mouse.get_pos()
+        diff_labels = {1: '★ 简单', 2: '★★ 中等', 3: '★★★ 困难'}
+
+        for btn in self.endgame_buttons:
+            rect = btn['rect']
+            puzzle = btn['puzzle']
+            diff = puzzle['difficulty']
+            diff_color = ENDGAME_DIFFICULTY_COLORS.get(diff, TEXT_COLOR)
+
+            is_hover = rect.collidepoint(mouse_pos)
+            bg = BUTTON_HOVER_COLOR if is_hover else BUTTON_COLOR
+            pygame.draw.rect(self.screen, bg, rect, border_radius=10)
+            pygame.draw.rect(self.screen, diff_color, rect, 3, border_radius=10)
+
+            # 题目序号 + 名称
+            name_text = self.normal_font.render(
+                f"{puzzle['id']}. {puzzle['name']}", True, TITLE_COLOR)
+            self.screen.blit(name_text, (rect.x + 14, rect.y + 12))
+
+            # 难度标签
+            diff_label = self.small_font.render(
+                diff_labels.get(diff, ''), True, diff_color)
+            self.screen.blit(diff_label, (rect.x + 14, rect.y + 44))
+
+            # 先手方标签（右侧）
+            turn_label = self.small_font.render('红先', True, (200, 60, 60))
+            self.screen.blit(turn_label, (rect.right - 60, rect.y + 44))
+
+            # 描述
+            desc_text = self.small_font.render(puzzle['description'], True, TEXT_COLOR)
+            self.screen.blit(desc_text, (rect.x + 14, rect.y + 76))
+
+        # 返回主菜单按钮
+        back_w, back_h = 240, 44
+        back_rect = pygame.Rect(0, 0, back_w, back_h)
+        back_rect.center = (WINDOW_WIDTH // 2, WINDOW_HEIGHT - 50)
+        self._endgame_back_btn = back_rect
+        is_hover = back_rect.collidepoint(mouse_pos)
+        pygame.draw.rect(self.screen, BUTTON_HOVER_COLOR if is_hover else BUTTON_COLOR,
+                         back_rect, border_radius=8)
+        pygame.draw.rect(self.screen, LINE_COLOR, back_rect, 2, border_radius=8)
+        back_label = self.normal_font.render('返回主菜单', True, TEXT_COLOR)
+        self.screen.blit(back_label, back_label.get_rect(center=back_rect.center))
     def draw_fps(self):
         """显示FPS"""
         fps = int(self.clock.get_fps())
